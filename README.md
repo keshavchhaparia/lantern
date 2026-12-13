@@ -331,7 +331,7 @@ Every setting is an environment variable or a line in `.env`. `.env.example` lis
 - **Set `API_KEY`** and call Lantern only from your backend.
 - **Redis is optional.** Without `REDIS_URL` the turn lock and the limit counters live in MongoDB, so any number of processes or replicas share them correctly. Set `REDIS_URL` if you already run Redis and want those hot counters off the database. If Redis is configured but unreachable at startup, Lantern logs a warning and uses MongoDB instead. `/healthz` shows which backend is in use.
 - **Install ripgrep** (`rg`) in the image. Deep Agents uses it for `grep` when it is available and falls back to a slower Python search otherwise.
-- **Ship the agent folder with the service**, or mount it, and set `AGENT_DIR` to its path.
+- **Use the Dockerfile.** It installs ripgrep and the locked dependencies, listens on `0.0.0.0` and reads `PORT` from the platform. The example `agent/` folder is copied into the image; replace it, or mount your own and set `AGENT_DIR`.
 - **Set `HOST=0.0.0.0`** in a container.
 - **Set the spend ceilings** to numbers you are comfortable paying, and add your model to `lantern/pricing.yaml` if it is not there, because unpriced models are not counted against spend limits.
 
