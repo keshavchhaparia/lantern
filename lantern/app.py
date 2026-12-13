@@ -140,8 +140,13 @@ async def lifespan(app: FastAPI):
     app.state.idempotency = IdempotencyStore(client, settings.mongo_db, settings.collection("idempotency"),
                                              settings.idempotency_ttl_seconds)
     await app.state.idempotency.ensure_indexes()
-    app.state.turns = await TurnGate.create(settings.redis_url, settings.turn_lock_ttl_seconds)
-    app.state.limits = Limits.create(settings, redis_client=app.state.turns.redis)
+    # Redis when REDIS_URL is set; otherwise both live in Mongo, which is just as correct across
+    # replicas. The limiter follows the lock's choice so the two never disagree.
+    db = client[settings.mongo_db]
+    app.state.turns = await TurnGate.create(
+        settings.redis_url, settings.turn_lock_ttl_seconds, db[settings.collection("turn_locks")])
+    app.state.limits = Limits.create(settings, redis_client=app.state.turns.redis,
+                                     mongo_collection=db[settings.collection("limits")])
     try:
         yield
     finally:

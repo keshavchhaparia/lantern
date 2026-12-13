@@ -6,9 +6,12 @@ loser's turn silently vanishes from the history. So we gate on the session:
 a second turn arriving while one is in flight is rejected (409), rather than
 queued or allowed to interleave.
 
-Two backends, same interface:
+Three backends, same interface:
   * redis  — correct across processes/replicas. Used when REDIS_URL is set.
-  * memory — correct for a single process only. The fallback.
+  * mongo  — also correct across processes/replicas, using the database Lantern
+             needs anyway. Used when REDIS_URL is not set (or not reachable).
+  * memory — correct for a single process only. Used only when neither is given
+             (tests, scripts).
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from typing import AsyncIterator
 from uuid import uuid4
 
@@ -53,10 +57,58 @@ return 0
 _RELEASE_TIMEOUT_SECONDS = 2.0
 
 
+class MongoLocks:
+    """The redis lock's three operations on a Mongo collection.
+
+    One document per held lock: `{_id: key, token, expires_at}`. Taking it is an
+    insert (the `_id` makes it unique), or taking over a document whose holder's
+    time ran out. Extending and releasing both match the token, so a turn can
+    never extend or delete a lock someone else holds. The TTL index only tidies
+    up; expiry is decided by `expires_at` here, because Mongo's TTL monitor runs
+    about once a minute.
+    """
+
+    def __init__(self, collection) -> None:
+        self.collection = collection
+
+    def ensure_indexes(self) -> None:
+        self.collection.create_index("expires_at", expireAfterSeconds=0)
+
+    @staticmethod
+    def _until(ttl_seconds: int) -> datetime:
+        return datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+
+    def acquire(self, key: str, token: str, ttl_seconds: int) -> bool:
+        from pymongo.errors import DuplicateKeyError
+
+        try:
+            self.collection.insert_one({"_id": key, "token": token, "expires_at": self._until(ttl_seconds)})
+            return True
+        except DuplicateKeyError:
+            taken = self.collection.find_one_and_update(
+                {"_id": key, "expires_at": {"$lte": datetime.now(timezone.utc)}},
+                {"$set": {"token": token, "expires_at": self._until(ttl_seconds)}},
+            )
+            return taken is not None
+
+    def extend(self, key: str, token: str, ttl_seconds: int) -> bool:
+        result = self.collection.update_one(
+            {"_id": key, "token": token}, {"$set": {"expires_at": self._until(ttl_seconds)}}
+        )
+        return result.matched_count > 0
+
+    def release(self, key: str, token: str) -> None:
+        self.collection.delete_one({"_id": key, "token": token})
+
+    def ping(self) -> None:
+        self.collection.database.client.admin.command("ping")
+
+
 class TurnGate:
-    def __init__(self, ttl_seconds: int, redis_client=None) -> None:
+    def __init__(self, ttl_seconds: int, redis_client=None, mongo_locks: MongoLocks | None = None) -> None:
         self._ttl = ttl_seconds
         self._redis = redis_client
+        self._mongo = mongo_locks if redis_client is None else None
         self._held: set[str] = set()
         self._guard = asyncio.Lock()
         self._release_timeout = _RELEASE_TIMEOUT_SECONDS
@@ -78,20 +130,27 @@ class TurnGate:
         interval = max(1.0, self._ttl / 3)
         while True:
             await asyncio.sleep(interval)
-            if not await self._extend(keys=[key], args=[token, self._ttl]):
+            if self._mongo is not None:
+                still_ours = await asyncio.to_thread(self._mongo.extend, key, token, self._ttl)
+            else:
+                still_ours = await self._extend(keys=[key], args=[token, self._ttl])
+            if not still_ours:
                 return  # no longer ours; nothing to keep alive
 
     @classmethod
-    async def create(cls, redis_url: str, ttl_seconds: int) -> "TurnGate":
-        """Build a gate, preferring redis. Falls back to in-process on any
-        connection failure — a degraded lock beats refusing to serve."""
+    async def create(
+        cls, redis_url: str, ttl_seconds: int, mongo_collection=None
+    ) -> "TurnGate":
+        """Build a gate: redis when REDIS_URL is set and reachable, otherwise
+        Mongo when a collection is given, otherwise in-process."""
+        fallback = cls._fallback(ttl_seconds, mongo_collection)
         if not redis_url:
-            log.warning(
-                "REDIS_URL is not set — the turn lock is in-process, which is "
-                "only correct with a single worker. Concurrent turns on one "
-                "session will race across workers."
-            )
-            return cls(ttl_seconds)
+            if fallback.backend == "memory":
+                log.warning(
+                    "neither REDIS_URL nor a Mongo collection was given — the "
+                    "turn lock is in-process, correct for a single worker only"
+                )
+            return fallback
         try:
             from redis.asyncio import Redis
 
@@ -103,17 +162,28 @@ class TurnGate:
             # a per-process one, and it caught typo'd URLs and bad passwords
             # indistinguishably from a transient blip.
             log.warning(
-                "cannot reach redis at %s (%s: %s) — falling back to an "
-                "in-process turn lock, correct for one worker only",
+                "cannot reach redis at %s (%s: %s) — falling back to the %s "
+                "turn lock",
                 redis_url,
                 type(exc).__name__,
                 exc,
+                fallback.backend,
             )
+            return fallback
+
+    @classmethod
+    def _fallback(cls, ttl_seconds: int, mongo_collection) -> "TurnGate":
+        if mongo_collection is None:
             return cls(ttl_seconds)
+        locks = MongoLocks(mongo_collection)
+        locks.ensure_indexes()
+        return cls(ttl_seconds, mongo_locks=locks)
 
     @property
     def backend(self) -> str:
-        return "redis" if self._redis else "memory"
+        if self._redis is not None:
+            return "redis"
+        return "mongo" if self._mongo is not None else "memory"
 
     @property
     def redis(self):
@@ -121,14 +191,21 @@ class TurnGate:
 
         Exposed so the rate limiter can share it: same process, same server,
         and a second connection pool would buy nothing. It also means the two
-        degrade together — if the lock is in-process because redis was
-        unreachable at boot, the limiter is per-process for the same reason,
-        rather than one silently working and the other not.
+        degrade together — if redis was unreachable at boot, the limiter falls
+        back to the same backend the lock did, rather than one silently working
+        and the other not.
         """
         return self._redis
 
     async def healthy(self) -> bool:
         """Probe the backend now, rather than reporting the boot-time choice."""
+        if self._mongo is not None:
+            try:
+                await asyncio.to_thread(self._mongo.ping)
+                return True
+            except Exception as exc:
+                log.warning("mongo health probe failed: %s: %s", type(exc).__name__, exc)
+                return False
         if self._redis is None:
             return True  # in-process: nothing to be unreachable
         try:
@@ -142,12 +219,12 @@ class TurnGate:
     async def hold(self, session_id: str) -> AsyncIterator[None]:
         """Hold the turn for `session_id`, or raise TurnBusy immediately."""
         key = f"lantern:turn:{session_id}"
-        if self._redis is not None:
+        if self._redis is not None or self._mongo is not None:
             token = uuid4().hex
             try:
-                acquired = await self._redis.set(key, token, nx=True, ex=self._ttl)
+                acquired = await self._acquire(key, token)
             except Exception as exc:
-                # Redis went away after boot. Admitting the turn unguarded could
+                # The lock backend went away after boot. Admitting the turn unguarded could
                 # corrupt a checkpoint, so refuse — but as a distinct error the
                 # API can turn into a 503, not the 500 an unhandled one produced.
                 log.error(
@@ -170,11 +247,11 @@ class TurnGate:
                 # so a bare `await release()` here is itself cancelled and the
                 # lock survives to its TTL, 409-ing that session for minutes.
                 # Shielding lets the DEL through; the timeout stops a wedged
-                # redis from hanging teardown.
+                # backend from hanging teardown.
                 with anyio.CancelScope(shield=True):
                     with anyio.move_on_after(self._release_timeout):
                         try:
-                            await self._release(keys=[key], args=[token])
+                            await self._release_held(key, token)
                         except Exception as exc:
                             # The lock will expire on its TTL; don't mask the
                             # turn's own outcome with a teardown failure.
@@ -195,6 +272,17 @@ class TurnGate:
             finally:
                 async with self._guard:
                     self._held.discard(key)
+
+    async def _acquire(self, key: str, token: str) -> bool:
+        if self._mongo is not None:
+            return await asyncio.to_thread(self._mongo.acquire, key, token, self._ttl)
+        return bool(await self._redis.set(key, token, nx=True, ex=self._ttl))
+
+    async def _release_held(self, key: str, token: str) -> None:
+        if self._mongo is not None:
+            await asyncio.to_thread(self._mongo.release, key, token)
+        else:
+            await self._release(keys=[key], args=[token])
 
     async def aclose(self) -> None:
         if self._redis is not None:

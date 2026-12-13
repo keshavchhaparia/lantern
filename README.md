@@ -4,13 +4,13 @@ Lantern turns a folder of files into a chat agent you can call over HTTP.
 
 You write how the agent should behave in `AGENTS.md`, drop the material it should answer from into `files/`, and run it. Each user gets private conversations that remember what was said, answers stream as server-sent events, and every turn is recorded with its model, latency, token usage and cost. Spend is capped per user and in total, so an exposed agent cannot run up your bill.
 
-It is built on [LangChain Deep Agents](https://github.com/langchain-ai/deepagents) and LangGraph, with MongoDB for conversations and (optionally) Redis for locks and limits.
+It is built on [LangChain Deep Agents](https://github.com/langchain-ai/deepagents) and LangGraph. MongoDB is the only service it needs. Redis is optional.
 
 ```
 your frontend  ──>  your backend  ──(API_KEY + X-User-Id)──>  Lantern  ──>  LLM provider
                                                                  │
                                                        agent/AGENTS.md, files/, skills/
-                                                       MongoDB (sessions, runs), Redis
+                                                       MongoDB (sessions, runs, locks, limits)
 ```
 
 Lantern is meant to sit behind your own backend. Your backend authenticates the person, holds the Lantern API key, and passes the person's id in a header. End users never talk to Lantern directly.
@@ -31,18 +31,17 @@ Lantern is meant to sit behind your own backend. Your backend authenticates the 
 
 ## Quick start
 
-You need Python 3.11+, [uv](https://docs.astral.sh/uv/), MongoDB, and a model provider key. Redis is optional for a single process.
+You need Python 3.11+, [uv](https://docs.astral.sh/uv/), MongoDB, and a model provider key. Redis is optional.
 
 ```bash
 git clone https://github.com/keshavchhaparia/lantern.git
 cd lantern
 uv sync
 
-# MongoDB and Redis, if you do not have them running already
+# MongoDB, if you do not have it running already
 docker run -d --name lantern-mongo -p 27017:27017 mongo:7
-docker run -d --name lantern-redis -p 6379:6379 redis:7
 
-cp .env.example .env      # then set OPENAI_API_KEY (and REDIS_URL=redis://localhost:6379/0)
+cp .env.example .env      # then set OPENAI_API_KEY
 uv run lantern            # serves the example agent on http://127.0.0.1:8020
 ```
 
@@ -163,7 +162,7 @@ Every route except `/healthz` needs an `X-User-Id` header naming the end user, a
 
 | Method and path | What it does |
 |---|---|
-| `GET /healthz` | Liveness and the backends in use: `{ok, agent, model, turn_lock, limits}`. `turn_lock` and `limits` are `redis` or `memory`. |
+| `GET /healthz` | Liveness and the backends in use: `{ok, agent, model, turn_lock, limits}`. `turn_lock` and `limits` are `redis` or `mongo`. |
 | `POST /sessions` | Starts a conversation owned by the caller. Returns 201 `{session_id, user_id}`. |
 | `GET /sessions?limit=&cursor=` | The caller's conversations, most recently active first: `{sessions, next_cursor}`. Each has `session_id`, `title` (from the first message), `created_at`, `last_turn_at`, `turn_count`. Pass `next_cursor` back as `cursor` for the next page. |
 | `GET /sessions/{id}` | The conversation: `{session_id, user_id, title, messages}`. Messages include tool calls and tool results. |
@@ -186,7 +185,7 @@ Status codes:
 | 409 | The session already has a turn running (`/turns`), or an `Idempotency-Key` is reused while its first attempt is still running. |
 | 422 | Blank message, message longer than `MAX_MESSAGE_CHARS`, or a malformed cursor. |
 | 429 | Over a turn or spend limit (`/turns`). `Retry-After` says when to try again. |
-| 503 | Redis is configured but unreachable, so the turn lock cannot be taken. Retry shortly. |
+| 503 | The lock backend (Redis or MongoDB) is unreachable, so the turn lock cannot be taken. Retry shortly. |
 
 On `/turns/stream` the response starts before the turn does, so a busy session, a limit or a lock failure arrives as an `error` event on a 200 response rather than as a status code.
 
@@ -321,7 +320,7 @@ Every setting is an environment variable or a line in `.env`. `.env.example` lis
 | `GLOBAL_DAILY_COST_LIMIT_USD` | `50.0` | Spend across all users per day. |
 | `SESSION_TITLE_CHARS` | `60` | How much of the first message becomes the title. |
 | `MAX_MESSAGE_CHARS` | `32000` | Longest message accepted. |
-| `REDIS_URL` | empty | Redis for the turn lock and limit counters. Required for more than one process. |
+| `REDIS_URL` | empty | Optional Redis for the turn lock and limit counters. Empty keeps them in MongoDB (`lantern_turn_locks`, `lantern_limits`), which is also correct across replicas. |
 | `TURN_LOCK_TTL_SECONDS` | `120` | Lock expiry. It is renewed while a turn runs, so this only bounds recovery after a crash. |
 | `HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` in a container. |
 | `PORT` | `8020` | Port. |
@@ -330,7 +329,7 @@ Every setting is an environment variable or a line in `.env`. `.env.example` lis
 ## Running in production
 
 - **Set `API_KEY`** and call Lantern only from your backend.
-- **Set `REDIS_URL`** whenever more than one process or replica runs. Without it each process has its own turn lock and its own limit counters, so two turns on one conversation can race and limits are counted per process. If Redis is unreachable at startup Lantern logs a warning and falls back to in-process state. `/healthz` shows which backend is in use.
+- **Redis is optional.** Without `REDIS_URL` the turn lock and the limit counters live in MongoDB, so any number of processes or replicas share them correctly. Set `REDIS_URL` if you already run Redis and want those hot counters off the database. If Redis is configured but unreachable at startup, Lantern logs a warning and uses MongoDB instead. `/healthz` shows which backend is in use.
 - **Install ripgrep** (`rg`) in the image. Deep Agents uses it for `grep` when it is available and falls back to a slower Python search otherwise.
 - **Ship the agent folder with the service**, or mount it, and set `AGENT_DIR` to its path.
 - **Set `HOST=0.0.0.0`** in a container.
@@ -340,11 +339,11 @@ Every setting is an environment variable or a line in `.env`. `.env.example` lis
 
 ```bash
 uv sync
-uv run pytest            # needs MongoDB on localhost:27017 and Redis on localhost:6379
+uv run pytest            # needs MongoDB on localhost:27017; uses Redis on localhost:6379 if it is running
 ```
 
 - `tests/unit/` covers the stores, the turn lock, the limits, pricing, run records, model settings and the example agent folder.
-- `tests/api/` runs the real app and the real Deep Agents graph against a scripted fake model. It covers user isolation, concurrent users, private scratch files, one turn per session, read-only files and path traversal, the event stream, idempotent replay and the spend limits.
+- `tests/api/` runs the real app and the real Deep Agents graph against a scripted fake model, once with Redis and once with MongoDB alone. It covers user isolation, concurrent users, private scratch files, one turn per session, read-only files and path traversal, the event stream, idempotent replay and the spend limits.
 
 No test calls a real model. Tests create their own throwaway databases and drop them afterwards.
 
@@ -358,7 +357,7 @@ Code map:
 | `lantern/config.py` | every setting |
 | `lantern/llm.py` | model construction per provider |
 | `lantern/sessions.py` | conversation index and ownership |
-| `lantern/turns.py` | one turn per session (Redis or in-process lock) |
+| `lantern/turns.py` | one turn per session (lock in Redis or MongoDB) |
 | `lantern/limits.py` | per-user and global turn and spend ceilings |
 | `lantern/runs.py` | run records: timings, tokens, cost, prompts |
 | `lantern/pricing.py`, `pricing.yaml` | token prices |

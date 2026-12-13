@@ -35,14 +35,18 @@ def model() -> FakeModel:
     return FakeModel()
 
 
-@pytest.fixture
-def test_settings(monkeypatch, agent_dir) -> Iterator[Any]:
-    """Point the shared settings at a throwaway database and the tmp agent folder; drop the db after."""
+@pytest.fixture(params=["redis", "mongo"])
+def test_settings(request, monkeypatch, agent_dir) -> Iterator[Any]:
+    """Point the shared settings at a throwaway database and the tmp agent folder; drop the db after.
+
+    Every API test runs twice: with REDIS_URL set, and without it, where the turn lock and the limit
+    counters live in Mongo. Lantern must behave the same either way."""
     db = f"lantern_api_test_{uuid4().hex[:10]}"
     monkeypatch.setattr(settings, "mongo_db", db)
     monkeypatch.setattr(settings, "agent_dir", agent_dir)
     monkeypatch.setattr(settings, "api_key", "")
-    monkeypatch.setattr(settings, "redis_url", settings.redis_url or "redis://localhost:6379/0")
+    redis_url = settings.redis_url or "redis://localhost:6379/0"
+    monkeypatch.setattr(settings, "redis_url", redis_url if request.param == "redis" else "")
     monkeypatch.setattr(settings, "record_prompts", True)
     yield settings
     client = MongoClient(settings.mongo_url)

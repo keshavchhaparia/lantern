@@ -133,3 +133,13 @@ async def test_paging_through_sessions_never_crosses_users(client, users):
     first = (await client.get("/sessions", params={"limit": 1}, headers=as_user(alice))).json()
     with_her_cursor = await client.get("/sessions", params={"cursor": first["next_cursor"]}, headers=as_user(bob))
     assert {s["session_id"] for s in with_her_cursor.json()["sessions"]} <= {bobs}
+
+
+async def test_healthz_names_the_lock_backend_in_use(client, test_settings):
+    """Mongo stands in for redis when REDIS_URL is empty; the lock and the limits always agree."""
+    body = (await client.get("/healthz")).json()
+    assert body["ok"] is True and body["turn_lock"] == body["limits"]
+    if not test_settings.redis_url:
+        assert body["turn_lock"] == "mongo"
+    else:   # redis when it is running here, and Mongo standing in when it is not
+        assert body["turn_lock"] in ("redis", "mongo")

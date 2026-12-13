@@ -1,7 +1,7 @@
 """The turn gate: one in-flight turn per session.
 
-Both backends are tested with the same assertions, so the in-process fallback
-can't silently diverge from the redis one.
+All three backends are tested with the same assertions, so neither the Mongo
+one nor the in-process fallback can silently diverge from the redis one.
 """
 
 from __future__ import annotations
@@ -15,18 +15,25 @@ import pytest
 from lantern.turns import TurnBusy, TurnGate
 
 
-@pytest.fixture(params=["redis", "memory"])
-def backend(request) -> tuple[str, str]:
-    """(url, expected backend). The redis case skips when redis is down."""
+@pytest.fixture(params=["redis", "mongo", "memory"])
+def backend(request) -> tuple[str, object, str]:
+    """(redis url, mongo collection, expected backend). The redis case skips when redis is down."""
     if request.param == "redis":
-        return request.getfixturevalue("redis_url"), "redis"
-    return "", "memory"
+        return request.getfixturevalue("redis_url"), None, "redis"
+    if request.param == "mongo":
+        return "", request.getfixturevalue("locks"), "mongo"
+    return "", None, "memory"
+
+
+@pytest.fixture
+def locks(mongo, db_name):
+    return mongo[db_name][f"turn_locks_{uuid4().hex[:8]}"]
 
 
 @pytest.fixture
 async def gate(backend):
-    url, _ = backend
-    gate = await TurnGate.create(url, 30)
+    url, collection, _ = backend
+    gate = await TurnGate.create(url, 30, collection)
     yield gate
     await gate.aclose()
 
@@ -37,7 +44,7 @@ def session_id() -> str:
 
 
 async def test_backend_is_the_one_we_asked_for(gate, backend):
-    assert gate.backend == backend[1]
+    assert gate.backend == backend[2]
 
 
 async def test_second_turn_on_a_held_session_is_rejected(gate):
@@ -136,3 +143,68 @@ async def test_keepalive_extends_a_turn_beyond_its_ttl(redis_url):
                     pass
     finally:
         await gate.aclose()
+
+
+# ── Mongo backend: no redis, still correct across processes ─────────────────
+
+
+async def test_mongo_is_used_when_redis_is_not_configured(locks):
+    gate = await TurnGate.create("", 30, locks)
+    assert gate.backend == "mongo" and gate.redis is None
+
+
+async def test_mongo_is_the_fallback_when_redis_is_unreachable(locks):
+    gate = await TurnGate.create("redis://127.0.0.1:6390/0", 30, locks)  # nothing there
+    assert gate.backend == "mongo"
+
+
+async def test_two_gates_on_one_collection_exclude_each_other(locks):
+    """Two processes (two gates) sharing the database: the second is refused."""
+    first, second = await TurnGate.create("", 30, locks), await TurnGate.create("", 30, locks)
+    sid = session_id()
+    async with first.hold(sid):
+        with pytest.raises(TurnBusy):
+            async with second.hold(sid):
+                pass
+    async with second.hold(sid):   # released, so the other process can take it
+        pass
+
+
+async def test_mongo_lock_document_is_removed_after_release(locks):
+    gate = await TurnGate.create("", 30, locks)
+    sid = session_id()
+    async with gate.hold(sid):
+        assert locks.count_documents({"_id": f"lantern:turn:{sid}"}) == 1
+    assert locks.count_documents({"_id": f"lantern:turn:{sid}"}) == 0
+
+
+async def test_an_expired_mongo_lock_can_be_taken_over(locks):
+    """A process that died mid-turn leaves its lock behind; after the TTL it must not block the session."""
+    from datetime import datetime, timedelta, timezone
+
+    sid = session_id()
+    locks.insert_one({"_id": f"lantern:turn:{sid}", "token": "dead-process",
+                      "expires_at": datetime.now(timezone.utc) - timedelta(seconds=1)})
+    gate = await TurnGate.create("", 30, locks)
+    async with gate.hold(sid):
+        assert locks.find_one({"_id": f"lantern:turn:{sid}"})["token"] != "dead-process"
+
+
+async def test_mongo_release_never_deletes_someone_elses_lock(locks):
+    """If our lock expired and another process took it, our release must leave theirs alone."""
+    gate = await TurnGate.create("", 30, locks)
+    sid = session_id()
+    key = f"lantern:turn:{sid}"
+    async with gate.hold(sid):
+        locks.update_one({"_id": key}, {"$set": {"token": "someone-else"}})
+    assert locks.find_one({"_id": key})["token"] == "someone-else"
+
+
+async def test_mongo_keepalive_extends_a_turn_beyond_its_ttl(locks):
+    gate = await TurnGate.create("", 2, locks)
+    sid = session_id()
+    async with gate.hold(sid):
+        await asyncio.sleep(5)  # 2.5x the TTL
+        with pytest.raises(TurnBusy):
+            async with gate.hold(sid):
+                pass

@@ -250,3 +250,73 @@ async def test_windows_count_apart():
     with pytest.raises(RateLimited) as caught:
         await limits.check_and_count("user:alice")
     assert caught.value.retry_after == 60
+
+
+
+# ── Mongo backend: no redis, counters shared by every process ───────────────
+
+
+@pytest.fixture
+def counters(mongo, db_name):
+    return mongo[db_name][f"limits_{uuid4().hex[:8]}"]
+
+
+async def test_mongo_counters_enforce_the_turn_limit_across_limiters(counters):
+    """Two processes (two limiters) on one collection count the same turns."""
+    one = UserLimiter(60, turn_limit=2, cost_limit_usd=0, mongo_collection=counters)
+    two = UserLimiter(60, turn_limit=2, cost_limit_usd=0, mongo_collection=counters)
+    assert one.backend == "mongo"
+    await one.check_and_count("user:a")
+    await two.check_and_count("user:a")
+    with pytest.raises(RateLimited):
+        await one.check_and_count("user:a")
+
+
+async def test_mongo_counters_enforce_spend(counters):
+    gate = UserLimiter(60, turn_limit=0, cost_limit_usd=1.0, mongo_collection=counters)
+    await gate.record_cost("user:a", 0.6)
+    await gate.check_and_count("user:a")
+    await gate.record_cost("user:a", 0.6)
+    with pytest.raises(RateLimited):
+        await gate.check_and_count("user:a")
+    assert await gate._peek("lantern:spend:user:a") == pytest.approx(1.2)
+
+
+async def test_a_closed_mongo_window_starts_again(counters):
+    """The window rolls from its first event: once it has closed, the count restarts."""
+    gate = UserLimiter(1, turn_limit=1, cost_limit_usd=0, mongo_collection=counters)
+    await gate.check_and_count("user:a")
+    with pytest.raises(RateLimited):
+        await gate.check_and_count("user:a")
+    await asyncio.sleep(1.2)
+    await gate.check_and_count("user:a")
+    assert counters.find_one({"_id": "lantern:turns:user:a"})["value"] == 1
+
+
+async def test_later_events_do_not_extend_a_mongo_window(counters):
+    gate = UserLimiter(60, turn_limit=0, cost_limit_usd=10, mongo_collection=counters)
+    await gate.record_cost("user:a", 1)
+    first = counters.find_one({"_id": "lantern:spend:user:a"})["expires_at"]
+    await asyncio.sleep(0.05)
+    await gate.record_cost("user:a", 1)
+    assert counters.find_one({"_id": "lantern:spend:user:a"})["expires_at"] == first
+
+
+async def test_unreachable_mongo_counters_fail_open():
+    """A spend guard that cannot count must not become an outage."""
+    from pymongo import MongoClient
+
+    dead = MongoClient("mongodb://127.0.0.1:27999", serverSelectionTimeoutMS=200)["x"]["limits"]
+    gate = UserLimiter(60, turn_limit=1, cost_limit_usd=0.01, mongo_collection=dead)
+    for _ in range(3):
+        await gate.check_and_count("user:a")
+
+
+async def test_limits_use_mongo_without_redis(counters):
+    limits = Limits.create(SimpleNamespace(user_limit_window_seconds=60, user_turn_limit=1, user_cost_limit_usd=0,
+                                           user_daily_turn_limit=0, user_daily_cost_limit_usd=0,
+                                           global_daily_cost_limit_usd=0), mongo_collection=counters)
+    assert limits.backend == "mongo"
+    await limits.check_and_count("user:a")
+    with pytest.raises(RateLimited):
+        await limits.check_and_count("user:a")

@@ -20,9 +20,10 @@ run — so the guarantee is "one turn of overshoot", not a hard ceiling. The tur
 that crosses the line completes and is billed; the next one is refused. For a
 bound whose job is catching a loop, stopping at N+1 is the same as stopping at N.
 
-Two backends, same interface, mirroring turns.py:
+Three backends, same interface, mirroring turns.py:
   * redis  — correct across processes/replicas. Used when REDIS_URL is set.
-  * memory — correct for a single process only. The fallback.
+  * mongo  — also correct across processes/replicas. Used without redis.
+  * memory — correct for a single process only (tests, scripts).
 
 **Keying.** By user. Every Lantern request names its user (X-User-Id, behind
 API_KEY), so the count follows the person across all their sessions and opening
@@ -31,8 +32,10 @@ a new session does not reset it.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+from datetime import datetime, timedelta, timezone
 
 log = logging.getLogger("lantern.limits")
 
@@ -72,11 +75,14 @@ class UserLimiter:
         turn_limit: int,
         cost_limit_usd: float,
         redis_client=None,
+        mongo_collection=None,
     ) -> None:
         self._window = window_seconds
         self._turns = turn_limit
         self._cost = cost_limit_usd
         self._redis = redis_client
+        # Counters as {_id: key, value, expires_at}; used only without redis.
+        self._mongo = mongo_collection if redis_client is None else None
         self._bump = redis_client.register_script(_BUMP_LUA) if redis_client else None
         # backend == "memory": {key: (expires_at, value)}
         self._local: dict[str, tuple[float, float]] = {}
@@ -88,14 +94,17 @@ class UserLimiter:
         turn_limit: int,
         cost_limit_usd: float,
         redis_client=None,
+        mongo_collection=None,
     ) -> "UserLimiter":
         """Share the turn gate's redis rather than opening a second one — same
         process, same server, and one connection is enough for both."""
-        return cls(window_seconds, turn_limit, cost_limit_usd, redis_client)
+        return cls(window_seconds, turn_limit, cost_limit_usd, redis_client, mongo_collection)
 
     @property
     def backend(self) -> str:
-        return "redis" if self._redis is not None else "memory"
+        if self._redis is not None:
+            return "redis"
+        return "mongo" if self._mongo is not None else "memory"
 
     @property
     def enabled(self) -> bool:
@@ -106,8 +115,40 @@ class UserLimiter:
         for key in [k for k, (expires, _) in self._local.items() if expires <= now]:
             del self._local[key]
 
+    def _mongo_bump(self, key: str, amount: float) -> float:
+        """One atomic update: add to a live window, or start a new one when the
+        counter is missing or its window has closed. Same rule as _BUMP_LUA:
+        the window rolls from its first event and later ones do not extend it."""
+        from pymongo import ReturnDocument
+
+        now = datetime.now(timezone.utc)
+        live = {"$gt": ["$expires_at", now]}
+        doc = self._mongo.find_one_and_update(
+            {"_id": key},
+            [{"$set": {
+                "value": {"$cond": [live, {"$add": ["$value", amount]}, amount]},
+                "expires_at": {"$cond": [live, "$expires_at", now + timedelta(seconds=self._window)]},
+            }}],
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        return float(doc["value"])
+
+    def _mongo_peek(self, key: str) -> float:
+        doc = self._mongo.find_one({"_id": key})
+        if not doc or doc["expires_at"].replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc):
+            return 0.0
+        return float(doc["value"])
+
     async def _bump_by(self, key: str, amount: float) -> float:
         """Add to a counter, returning its new value. Creates the window."""
+        if self._mongo is not None:
+            try:
+                return await asyncio.to_thread(self._mongo_bump, key, amount)
+            except Exception as exc:
+                log.warning("rate limit backend unreachable (%s: %s) — allowing the turn",
+                            type(exc).__name__, exc)
+                return 0.0  # fail open, as below
         if self._redis is not None:
             try:
                 value = await self._bump(keys=[key], args=[amount, self._window])
@@ -135,6 +176,11 @@ class UserLimiter:
         return current
 
     async def _peek(self, key: str) -> float:
+        if self._mongo is not None:
+            try:
+                return await asyncio.to_thread(self._mongo_peek, key)
+            except Exception:
+                return 0.0  # fail open
         if self._redis is not None:
             try:
                 value = await self._redis.get(key)
@@ -205,13 +251,18 @@ class Limits:
         self._checks = checks
 
     @classmethod
-    def create(cls, settings, redis_client=None) -> "Limits":
+    def create(cls, settings, redis_client=None, mongo_collection=None) -> "Limits":
+        """Counters in redis when there is one, else in `mongo_collection` (with
+        a TTL index that tidies closed windows), else in process memory."""
+        if redis_client is None and mongo_collection is not None:
+            mongo_collection.create_index("expires_at", expireAfterSeconds=0)
+        shared = dict(redis_client=redis_client, mongo_collection=mongo_collection)
         return cls([
             (UserLimiter.create(settings.user_limit_window_seconds, settings.user_turn_limit,
-                                settings.user_cost_limit_usd, redis_client), "{user}"),
+                                settings.user_cost_limit_usd, **shared), "{user}"),
             (UserLimiter.create(cls.DAY, settings.user_daily_turn_limit,
-                                settings.user_daily_cost_limit_usd, redis_client), "day:{user}"),
-            (UserLimiter.create(cls.DAY, 0, settings.global_daily_cost_limit_usd, redis_client), "day:global"),
+                                settings.user_daily_cost_limit_usd, **shared), "day:{user}"),
+            (UserLimiter.create(cls.DAY, 0, settings.global_daily_cost_limit_usd, **shared), "day:global"),
         ])
 
     @property
