@@ -1,0 +1,110 @@
+# USD per 1,000,000 tokens. Edit freely — this file is the only source of cost
+# figures, and a model absent from it yields `cost: null` rather than a guess.
+#
+# `input` and `output` are required. The cache keys are optional:
+#
+#   cache_read     tokens served from a prompt cache (a hit)
+#   cache_write    tokens written to a prompt cache on a miss
+#   cache_write_1h same, for Anthropic's 1-hour TTL, which costs more than 5m
+#
+# A model that reports cache tokens but has no cache rate is priced at the full
+# `input` rate — an over-estimate you can SEE in the run's `rate_per_mtok`,
+# rather than a silent discount.
+#
+# Every figure below is read off the provider's own price list, not computed
+# from a multiplier. That distinction cost something to learn: the Gemini cache
+# rates were once derived at 0.25x input and were wrong by 2.5x — Google
+# discounts a cache hit to 0.1x, same as Anthropic.
+#
+# Anthropic:    platform.claude.com/docs/en/about-claude/pricing
+# OpenAI:       developers.openai.com/api/docs/pricing
+# Google:       ai.google.dev/gemini-api/docs/pricing
+# All three verified 2026-08-24. Providers change prices; re-check before
+# trusting a cost total that matters.
+
+anthropic:
+  claude-fable-5:      {input: 10.00, output: 50.00, cache_read: 1.000, cache_write: 12.50, cache_write_1h: 20.00}
+  claude-mythos-5:     {input: 10.00, output: 50.00, cache_read: 1.000, cache_write: 12.50, cache_write_1h: 20.00}
+  claude-opus-5:       {input: 5.00,  output: 25.00, cache_read: 0.500, cache_write: 6.25,  cache_write_1h: 10.00}
+  claude-opus-4-8:     {input: 5.00,  output: 25.00, cache_read: 0.500, cache_write: 6.25,  cache_write_1h: 10.00}
+  claude-opus-4-7:     {input: 5.00,  output: 25.00, cache_read: 0.500, cache_write: 6.25,  cache_write_1h: 10.00}
+  claude-opus-4-6:     {input: 5.00,  output: 25.00, cache_read: 0.500, cache_write: 6.25,  cache_write_1h: 10.00}
+  # 2.00/10.00 was announced as introductory pricing through 2026-08-31. It is
+  # now the standard price — the scheduled rise to 3.00/15.00 was cancelled, so
+  # the higher figures this file used to carry against September were overs by
+  # 50% rather than prudent.
+  claude-sonnet-5:     {input: 2.00,  output: 10.00, cache_read: 0.200, cache_write: 2.50,  cache_write_1h: 4.00}
+  claude-sonnet-4-6:   {input: 3.00,  output: 15.00, cache_read: 0.300, cache_write: 3.75,  cache_write_1h: 6.00}
+  claude-haiku-4-5:    {input: 1.00,  output: 5.00,  cache_read: 0.100, cache_write: 1.25,  cache_write_1h: 2.00}
+
+# The older models cache automatically and bill nothing for the write, so they
+# carry `cache_read` alone. The GPT-5.6 and GPT-6 families take explicit breakpoints — see
+# caching.py and PROMPT_CACHE_EXPLICIT_MODELS — and charges 1.25x input to write,
+# which is why those have a `cache_write` and the rest do not.
+openai:
+  gpt-6-luna:          {input: 0.10,  output: 0.50,  cache_read: 0.010, cache_write: 0.125}
+  gpt-5.6-sol:         {input: 4.00,  output: 20.00, cache_read: 0.400, cache_write: 5.00}
+  gpt-5.6-terra:       {input: 2.00,  output: 12.00, cache_read: 0.200, cache_write: 2.50}
+  gpt-5.6-luna:        {input: 0.20,  output: 1.20,  cache_read: 0.020, cache_write: 0.25}
+  # gpt-5.5 and gpt-5.4 are the <272k-context rates; longer prompts are dearer.
+  gpt-5.5:             {input: 5.00,  output: 30.00, cache_read: 0.500}
+  gpt-5.4:             {input: 2.50,  output: 15.00, cache_read: 0.250}
+  gpt-5.4-mini:        {input: 0.75,  output: 4.50,  cache_read: 0.075}
+  gpt-5.4-nano:        {input: 0.20,  output: 1.25,  cache_read: 0.020}
+  gpt-5.1:             {input: 1.25,  output: 10.00, cache_read: 0.125}
+  gpt-4.1:             {input: 2.00,  output: 8.00,  cache_read: 0.500}
+  gpt-4.1-mini:        {input: 0.40,  output: 1.60,  cache_read: 0.100}
+  gpt-4o:              {input: 2.50,  output: 10.00, cache_read: 1.250}
+  gpt-4o-mini:         {input: 0.15,  output: 0.60,  cache_read: 0.075}
+
+# ai.google.dev/gemini-api/docs/pricing
+# Gemini discounts a cache hit to 0.1x input and bills nothing for the write, so
+# these entries carry `cache_read` and no `cache_write`. Four things a flat table
+# cannot express:
+#  - Gemini 3.7/3.6 Flash are promotional through 2026-12-31 and then DOUBLE, to
+#    1.50/7.50 with a 0.15 cache read. The figures below are today's rates.
+#  - Pro is tiered on prompt size; these are the <=200k-token rates. Above that,
+#    3.1 Pro is 4.00/18.00 (cache 0.40) and 2.5 Pro 2.50/15.00 (cache 0.25).
+#  - AUDIO input is dearer than text on the Flash and Flash-Lite models — 2.5
+#    Flash is 1.00 rather than 0.30, 3.1 Flash-Lite 0.50 rather than 0.25 — so a
+#    voice workload priced from this table reads low. Text/image/video rates are
+#    what's listed.
+#  - `cache_read` covers IMPLICIT caching, which is automatic and free to store.
+#    Explicit caching (`cached_content`, which this codebase does not use) also
+#    bills storage per hour for as long as the cache lives — 1.00/hr on most
+#    models, 4.50/hr on Pro — which is a function of wall-clock, not of any token
+#    count on the turn.
+google_genai:
+  gemini-3.7-flash:       {input: 0.75, output: 3.75,  cache_read: 0.075}  # doubles 2027-01-01
+  gemini-3.6-flash:       {input: 0.75, output: 3.75,  cache_read: 0.075}  # doubles 2027-01-01
+  gemini-3.5-flash:       {input: 1.50, output: 9.00,  cache_read: 0.150}
+  gemini-3.5-flash-lite:  {input: 0.30, output: 2.50,  cache_read: 0.030}
+  gemini-3.1-pro-preview: {input: 2.00, output: 12.00, cache_read: 0.200}  # <=200k prompt
+  gemini-3.1-flash-lite:  {input: 0.25, output: 1.50,  cache_read: 0.025}
+  gemini-3-flash-preview: {input: 0.50, output: 3.00,  cache_read: 0.050}
+  gemini-2.5-pro:         {input: 1.25, output: 10.00, cache_read: 0.125}  # <=200k prompt
+  gemini-2.5-flash:       {input: 0.30, output: 2.50,  cache_read: 0.030}
+  gemini-2.5-flash-lite:  {input: 0.10, output: 0.40,  cache_read: 0.010}
+
+# api-docs.deepseek.com/quick_start/pricing
+# These are OFF-PEAK rates. DeepSeek doubles them during peak hours
+# (01:00-04:00 and 06:00-10:00 UTC, Mon-Fri), which a static table cannot
+# represent — treat a DeepSeek total as a lower bound.
+#
+# No cache rates: DeepSeek does cache automatically, but reports the hit under
+# `prompt_cache_hit_tokens` rather than the `prompt_tokens_details.cached_tokens`
+# that langchain-deepseek inherits from ChatOpenAI — so no cache tokens reach us
+# to price, and a hit currently shows up as ordinary input.
+deepseek:
+  deepseek-v4-flash:            {input: 0.22, output: 0.66}
+  deepseek-v4-pro:              {input: 0.66, output: 1.98}
+  deepseek-v4-flash-vision-exp: {input: 0.22, output: 0.66}
+
+# Kimi / Moonshot is reached through the `openai` provider + LLM_BASE_URL, so
+# entries go here under whatever model id you send. Left empty deliberately: I
+# could not read current rates off platform.kimi.ai, and a guessed number is
+# worse than none — an unpriced model reports cost: null and counts itself in
+# `unpriced`. Fill these in from their pricing page and cost starts working.
+# kimi:
+#   kimi-k3:      {input: ?, output: ?}
+#   kimi-k2.6:    {input: ?, output: ?}
