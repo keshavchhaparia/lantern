@@ -517,10 +517,29 @@ async def stream_turn(request: Request, session_id: str, body: TurnIn, record: d
     return EventSourceResponse(relay())
 
 
+def _listen_socket(host: str, port: int):
+    """An IPv6 host such as "::" gets a dual-stack socket. Python's server
+    otherwise listens on IPv6 alone, and a platform health check that comes
+    over IPv4 (Railway's does) never reaches the app."""
+    import socket
+
+    if ":" not in host:
+        return None
+    sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    sock.bind((host, port))
+    return sock
+
+
 def main() -> None:
     import uvicorn
 
-    uvicorn.run(app, host=settings.host, port=settings.port)
+    sock = _listen_socket(settings.host, settings.port)
+    if sock is None:
+        uvicorn.run(app, host=settings.host, port=settings.port)
+    else:
+        uvicorn.Server(uvicorn.Config(app)).run(sockets=[sock])
 
 
 if __name__ == "__main__":

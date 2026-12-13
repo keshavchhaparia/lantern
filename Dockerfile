@@ -14,6 +14,6 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY . .
 RUN uv sync --frozen --no-dev
 
-# Listen on every interface; PORT comes from the platform (Railway sets it).
-ENV HOST=0.0.0.0 PATH="/app/.venv/bin:$PATH"
+# Listen on every interface, IPv4 and IPv6 (Railway private networking); PORT comes from the platform (Railway sets it).
+ENV HOST=:: PATH="/app/.venv/bin:$PATH"
 CMD ["lantern"]
